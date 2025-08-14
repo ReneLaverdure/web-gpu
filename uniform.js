@@ -1,4 +1,14 @@
-//my unform filey
+const rand = (min, max) => {
+  if (min === undefined) {
+    min = 0;
+    max = 1;
+  } else if (max === undefined) {
+    max = min;
+    min = 0;
+  }
+  return min + Math.random() * (max - min);
+};
+
 async function main() {
   const adapter = await navigator.gpu?.requestAdapter();
   const device = await adapter?.requestDevice();
@@ -22,11 +32,14 @@ async function main() {
     code: `
         struct OurStruct {
             color: vec4f,
-            scale: vec2f,
             offset: vec2f,
         };
+        struct OtherStruct {
+            scale: vec2f
+        }
  
         @group(0) @binding(0) var<uniform> ourStruct: OurStruct;
+        @group(0) @binding(1) var<uniform> otherStruct: OtherStruct;
         @vertex fn vs(
         @builtin(vertex_index) vertexIndex : u32
         ) -> @builtin(position) vec4f {
@@ -37,7 +50,7 @@ async function main() {
         );
  
         return vec4f(
-            pos[vertexIndex] * ourStruct.scale + ourStruct.offset, 0.0, 1.0);
+            pos[vertexIndex] * otherStruct.scale + ourStruct.offset, 0.0, 1.0);
       }
  
       @fragment fn fs() -> @location(0) vec4f {
@@ -57,29 +70,60 @@ async function main() {
       targets: [{ format: presentationFormat }],
     },
   });
-  const uniformBufferSize =
+  //create 2 buffers for uniform values
+  const staticUniformBufferSize =
     4 * 4 + // color is 4 32bit floats
-    2 * 4 + // scale is 2 32bit floats
-    2 * 4; //offset is 2 32 bit floats
-  const uniformBuffer = device.createBuffer({
-    label: "uniform for triangle",
-    size: uniformBufferSize,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-
-  const uniformValues = new Float32Array(uniformBuffer / 4);
+    2 * 4 + // offset is 2 32bit floats
+    2 * 4; // padding
+  const uniformBufferSize = 2 * 4; // scale is 2 32bit floats 4bytes each
 
   const kColorOffset = 0;
-  const kScaleOffset = 4;
-  const kOffsetOffset = 6;
+  const kOffsetOffset = 4;
 
-  uniformValues.set([0, 1, 0, 1], kColorOffset); // set the color
-  uniformValues.set([-0.5, -0.25], kOffsetOffset);
+  const kScaleOffset = 0;
 
-  const bindGroup = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
-  });
+  const kNumObject = 100;
+  const objectInfos = [];
+
+  for (let i = 0; i < kNumObject; i++) {
+    const staticUniformBuffer = device.createBuffer({
+      label: `uniforms for obj: ${i}`,
+      size: staticUniformBufferSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    // create typeded array to hold value for uniforms
+    const staticUniformValues = new Float32Array(staticUniformBufferSize / 4);
+    staticUniformValues.set([rand(), rand(), rand(), 1], kColorOffset);
+    staticUniformValues.set([rand(-0.9, 0.9), rand(-0.9, 0.9)], kOffsetOffset);
+    device.queue.writeBuffer(staticUniformBuffer, 0, staticUniformValues);
+
+    // create a typedarray to hold the values for the uniforms in JavaScript
+    const uniformValues = new Float32Array(uniformBufferSize / 4);
+    const uniformBuffer = device.createBuffer({
+      label: `changing uniforms for obj: ${i}`,
+      size: uniformBufferSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    const bindGroup = device.createBindGroup({
+      label: `bind group for obj: ${i}`,
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: staticUniformBuffer } },
+        { binding: 1, resource: { buffer: uniformBuffer } },
+      ],
+    });
+
+    objectInfos.push({
+      scale: rand(0.2, 0.5),
+      uniformBuffer,
+      uniformValues,
+      bindGroup,
+    });
+  }
+
+  console.log(objectInfos);
 
   const renderPassDescriptor = {
     label: "our basic canvas renderPass",
@@ -96,10 +140,7 @@ async function main() {
   function render() {
     //get current texture from canvas context
     //set it texture to render to
-    const aspect = canvas.width / canvas.height;
-    uniformValues.set([0.5 / aspect, 0.5], kScaleOffset); // set scale
 
-    device.queue.writeBuffer(uniformBuffer, 0, uniformValues);
     renderPassDescriptor.colorAttachments[0].view = context
       .getCurrentTexture()
       .createView();
@@ -110,8 +151,20 @@ async function main() {
     //make render pass encoder to encode render speicif command
     const pass = encoder.beginRenderPass(renderPassDescriptor);
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.draw(3); //call our vertex shader 3 times
+    const aspect = canvas.width / canvas.height;
+    for (const {
+      scale,
+      bindGroup,
+      uniformBuffer,
+      uniformValues,
+    } of objectInfos) {
+      uniformValues.set([scale / aspect, scale], kScaleOffset);
+      device.queue.writeBuffer(uniformBuffer, 0, uniformValues);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+    }
+
+    //call our vertex shader 3 times
     pass.end();
 
     const commandBuffer = encoder.finish();
